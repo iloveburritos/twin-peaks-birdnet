@@ -26,6 +26,7 @@ STATE = HOME / ".local" / "state" / "twinpeaks-uploader.json"
 DB = HOME / "BirdNET-Pi" / "scripts" / "birds.db"
 BY_DATE = HOME / "BirdSongs" / "Extracted" / "By_Date"
 UA = "twin-peaks-birdnet-uploader/1.0"
+MAX_CLIP_BYTES = 25 * 1024 * 1024  # matches the archive's limit in src/index.js
 
 
 def load_conf():
@@ -124,25 +125,56 @@ def main():
             sent[f] = [current[f][0], 0]
         save(state)
 
-    # 3. Clips, oldest first, a limited number per run.
+    # 3. Clips, oldest first, a limited number per run. One bad clip must
+    # never hold up the ones after it, so each upload fails on its own.
     budget = int(conf["MAX_CLIPS_PER_RUN"])
+    failed = 0
     for f in sorted(current, key=lambda name: current[name][:2]):
         if budget <= 0:
             break
         if sent.get(f, [None, 1])[1]:
             continue
         date, clock = current[f][0], current[f][1]
-        if to_epoch(date, clock) < clips_since:
+        when = to_epoch(date, clock)
+        if when < clips_since:
             sent[f][1] = 2  # recorded before the voice filter: row only, no audio
             continue
         clip = find_clip(date, f)
         if clip is None:
             continue  # not extracted yet; try again next run
+        size = clip.stat().st_size
+        if size > MAX_CLIP_BYTES:
+            # The archive refuses these (HTTP 413), and reading one into
+            # memory can exhaust a small Pi. Skip without opening it.
+            print(f"skipping oversized clip ({size} bytes): {clip}")
+            sent[f][1] = 3
+            save(state)
+            continue
+        if size == 0:
+            # Still being written, or extraction failed.
+            if time.time() - when > 3600:
+                print(f"giving up on empty clip: {clip}")
+                sent[f][1] = 3
+                save(state)
+            continue
+        data = clip.read_bytes()
         quoted = urllib.request.quote(f, safe="")
-        call(conf, "PUT", f"/api/clip?file={quoted}", clip.read_bytes(), "audio/mpeg")
+        try:
+            call(conf, "PUT", f"/api/clip?file={quoted}", data, "audio/mpeg")
+        except urllib.error.HTTPError as err:
+            if 400 <= err.code < 500 and err.code != 429:
+                # The archive refused this clip; skip it rather than retry forever.
+                print(f"clip refused ({err.code}): {f}")
+                sent[f][1] = 3
+                save(state)
+                failed += 1
+                continue
+            raise  # server trouble or rate limited: try again next run
         sent[f][1] = 1
         budget -= 1
         save(state)
+    if failed:
+        print(f"{failed} clip(s) refused this run")
 
     save(state)
     print(f"ok: {len(fresh)} new, {len(gone)} removed, {len(current)} in window")
