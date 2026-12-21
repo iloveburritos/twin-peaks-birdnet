@@ -315,8 +315,24 @@ async function exportCsv(env) {
   });
 }
 
+// Clips are free to listen to and to link, but each visitor gets a limited
+// number per minute, so nobody can bulk-download the archive by script.
+// Researchers who want everything can ask (see the About section).
+async function clipAllowed(request, env) {
+  if (!env.CLIP_LIMITER) return true; // binding absent (e.g. local dev)
+  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+  const { success } = await env.CLIP_LIMITER.limit({ key: ip });
+  return success;
+}
+
 async function serveClip(request, env, file) {
   if (!FILE_OK.test(file)) return new Response('Not found', { status: 404 });
+  if (!(await clipAllowed(request, env))) {
+    return new Response(
+      'Too many recordings requested. Please wait a minute. For bulk access to the archive, ' +
+      'see the About section at https://twinpeaksbirds.com\n',
+      { status: 429, headers: { 'retry-after': '60', 'content-type': 'text/plain; charset=utf-8' } });
+  }
   const row = await env.DB.prepare(
     'SELECT 1 FROM detections WHERE file = ?1 AND has_clip = 1 AND ts <= ?2').bind(file, cutoff(env)).first();
   if (!row) return new Response('Not found', { status: 404 });
@@ -333,6 +349,7 @@ async function serveObject(request, env, key, cacheControl) {
   headers.set('accept-ranges', 'bytes');
   headers.set('cache-control', cacheControl);
   headers.set('access-control-allow-origin', '*');
+  headers.set('x-robots-tag', 'noindex');
   if (obj.range && request.headers.has('range')) {
     const start = obj.range.offset ?? 0;
     const len = obj.range.length ?? obj.size - start;
