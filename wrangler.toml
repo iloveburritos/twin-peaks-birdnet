@@ -13,13 +13,8 @@ STATION_NAME = "Birds of Twin Peaks"
 # can be deleted on the Pi first. "0.25" is 15 minutes; "0" publishes
 # immediately.
 PUBLISH_DELAY_HOURS = "0.25"
-
-# Per-visitor limit on audio clips: enough to listen freely, too few to
-# scrape the archive. `period` must be 10 or 60 (seconds).
-[[ratelimits]]
-name = "CLIP_LIMITER"
-namespace_id = "1001"
-simple = { limit = 60, period = 60 }
+ALERT_FROM = "alerts@twinpeaksbirds.com"
+ALERT_TO = "maariabajwa@gmail.com"
 
 [[d1_databases]]
 binding = "DB"
@@ -29,3 +24,13 @@ database_id = "c159e453-5086-46a1-b9b1-63dc8a7c8cd1"
 [[r2_buckets]]
 binding = "CLIPS"
 bucket_name = "twin-peaks-clips"
+
+# Health check: emails ALERT_TO if audio stops uploading or the station goes
+# quiet for 3 hours, and again on recovery. Needs Email Routing enabled on
+# the domain, with ALERT_TO verified as a destination address.
+[triggers]
+crons = ["*/30 * * * *"]
+
+[[send_email]]
+name = "ALERT_EMAIL"
+destination_address = "maariabajwa@gmail.com"

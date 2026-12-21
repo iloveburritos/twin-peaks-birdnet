@@ -26,13 +26,17 @@ Raspberry Pi (home, private) --every 5 min, outbound only--> Cloudflare --> publ
   uploader was installed. To publish audio only from a certain moment on, set
   `CLIPS_SINCE` (`YYYY-MM-DD HH:MM:SS`) in the uploader config on the Pi.
 - The map shows the general Twin Peaks area, not the station.
-- Anyone can listen to and link clips, but each visitor is limited to 60
-  clips a minute (`CLIP_LIMITER` in `wrangler.toml`) so the archive can't be
-  scraped. Bulk copies are shared for research on request.
+- Anyone can listen to and link clips, but a Cloudflare rate limiting rule
+  (dashboard: Security > Security rules) blocks a visitor for 10 seconds after
+  30 clip requests in 10 seconds, so the archive can't be scraped. Bulk copies
+  are shared for research on request.
+- Read API responses are cached at the edge (60 s to 15 min), so heavy traffic
+  doesn't turn into heavy database reads.
 
 ## Deploy (on your Mac, about 15 minutes)
 
-Needs [Node.js](https://nodejs.org) and a Cloudflare account.
+Needs [Node.js](https://nodejs.org) 22 (see `.nvmrc`; Wrangler crashes on Node 23) and a
+Cloudflare account.
 
 ```sh
 npm install

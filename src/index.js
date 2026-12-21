@@ -5,9 +5,11 @@
 // routes are public and only ever return what the Pi chose to send:
 // date, time, species, confidence, and the clip. No coordinates.
 //
-// Bindings (wrangler.toml): DB (D1), CLIPS (R2), ASSETS (static site)
-// Vars: PUBLISH_DELAY_HOURS, STATION_NAME.  Secret: INGEST_TOKEN
+// Bindings (wrangler.toml): DB (D1), CLIPS (R2), ASSETS (static site),
+// ALERT_EMAIL (send_email).  Vars: PUBLISH_DELAY_HOURS, STATION_NAME,
+// ALERT_FROM, ALERT_TO.  Secret: INGEST_TOKEN
 
+import { EmailMessage } from 'cloudflare:email';
 import { speciesAbout } from './wiki.js';
 import EBIRD from './ebird-codes.json';
 
@@ -271,6 +273,24 @@ async function speciesDetail(env, url) {
     { 'cache-control': 'public, max-age=300' });
 }
 
+// Read endpoints are cached at the edge, so a visitor (or a bot) reloading a
+// page reuses one database query per location per `ttl` seconds instead of
+// running it every time. The key is built only from parameters the endpoint
+// uses, so junk query strings can't bypass the cache.
+async function cached(ctx, keyPath, ttl, build) {
+  const cache = caches.default;
+  const key = new Request(`https://cache.internal/v1${keyPath}`);
+  const hit = await cache.match(key);
+  if (hit) return hit;
+  const res = await build();
+  if (res.status === 200) {
+    const stored = new Response(res.clone().body, res);
+    stored.headers.set('cache-control', `public, max-age=${ttl}`);
+    ctx.waitUntil(cache.put(key, stored));
+  }
+  return res;
+}
+
 // Wikipedia description + eBird code for one species, cached at the edge for
 // a week so Wikipedia is asked at most once per species per week.
 async function about(request, env, ctx, url) {
@@ -315,24 +335,10 @@ async function exportCsv(env) {
   });
 }
 
-// Clips are free to listen to and to link, but each visitor gets a limited
-// number per minute, so nobody can bulk-download the archive by script.
-// Researchers who want everything can ask (see the About section).
-async function clipAllowed(request, env) {
-  if (!env.CLIP_LIMITER) return true; // binding absent (e.g. local dev)
-  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
-  const { success } = await env.CLIP_LIMITER.limit({ key: ip });
-  return success;
-}
-
+// Clip downloads are rate-limited per visitor by a Cloudflare WAF rule on
+// /clips/ (dashboard: Security > Security rules), before the Worker runs.
 async function serveClip(request, env, file) {
   if (!FILE_OK.test(file)) return new Response('Not found', { status: 404 });
-  if (!(await clipAllowed(request, env))) {
-    return new Response(
-      'Too many recordings requested. Please wait a minute. For bulk access to the archive, ' +
-      'see the About section at https://twinpeaksbirds.com\n',
-      { status: 429, headers: { 'retry-after': '60', 'content-type': 'text/plain; charset=utf-8' } });
-  }
   const row = await env.DB.prepare(
     'SELECT 1 FROM detections WHERE file = ?1 AND has_clip = 1 AND ts <= ?2').bind(file, cutoff(env)).first();
   if (!row) return new Response('Not found', { status: 404 });
@@ -361,6 +367,80 @@ async function serveObject(request, env, key, cacheControl) {
   return new Response(obj.body, { headers });
 }
 
+// ---------------------------------------------------------------- alerts
+
+// Runs on a schedule (wrangler.toml [triggers]). Emails the owner once when
+// audio stops arriving or the station goes quiet, and once when it recovers.
+const ALERT_AFTER_SECS = 3 * 3600;
+const ALERT_STATES = {
+  0: null,
+  1: 'Audio has stopped uploading',
+  2: 'The station is offline',
+};
+
+async function checkHealth(env) {
+  await ensureSchema(env);
+  const now = Math.floor(Date.now() / 1000);
+  const [det, clip, seen, prev] = await env.DB.batch([
+    env.DB.prepare('SELECT MAX(ts) AS ts FROM detections'),
+    env.DB.prepare('SELECT MAX(ts) AS ts FROM detections WHERE has_clip = 1'),
+    env.DB.prepare(`SELECT v FROM meta WHERE k = 'last_seen'`),
+    env.DB.prepare(`SELECT v FROM meta WHERE k = 'alert_state'`),
+  ]);
+  const lastDet = det.results[0]?.ts ?? null;
+  const lastClip = clip.results[0]?.ts ?? null;
+  const lastSeen = seen.results[0]?.v ?? null;
+  const before = prev.results[0] ? prev.results[0].v : null; // null: first run
+
+  let state = 0;
+  if (lastSeen !== null && now - lastSeen > ALERT_AFTER_SECS) state = 2;
+  else if (lastDet !== null && lastDet - (lastClip ?? 0) > ALERT_AFTER_SECS) state = 1;
+  if (state === before) return;
+
+  const fmt = (ts) => (ts ? new Date(ts * 1000).toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }) + ' Pacific' : 'never');
+  const facts = [
+    `Last detection: ${fmt(lastDet)}`,
+    `Last detection with audio: ${fmt(lastClip)}`,
+    `Station last checked in: ${fmt(lastSeen)}`,
+  ].join('\n');
+  let subject, body;
+  if (before === null) {
+    subject = 'Bird station alerts are set up';
+    body = `You'll get an email from this address if audio stops uploading to ` +
+      `twinpeaksbirds.com, or if the station goes offline, for more than 3 hours, ` +
+      `and another when it recovers.\n\nRight now: ${state ? ALERT_STATES[state] : 'all good'}.`;
+  } else if (state) {
+    subject = ALERT_STATES[state];
+    body = state === 2
+      ? `The Pi hasn't checked in for over 3 hours. Its battery may be flat, or it lost Wi-Fi.`
+      : `Detections are still arriving, but none has had audio for over 3 hours. ` +
+        `On the Pi, check: journalctl -u twinpeaks-uploader -n 20 --no-pager`;
+  } else {
+    subject = 'Bird station recovered';
+    body = 'Audio is uploading again.';
+  }
+  await sendAlert(env, `Birds of Twin Peaks: ${subject}`, `${body}\n\n${facts}\n\nhttps://twinpeaksbirds.com\n`);
+  await env.DB.prepare(
+    `INSERT INTO meta (k, v) VALUES ('alert_state', ?1)
+       ON CONFLICT(k) DO UPDATE SET v = excluded.v`).bind(state).run();
+}
+
+async function sendAlert(env, subject, text) {
+  const from = env.ALERT_FROM, to = env.ALERT_TO;
+  const raw = [
+    `From: Birds of Twin Peaks <${from}>`,
+    `To: ${to}`,
+    `Subject: ${subject}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${crypto.randomUUID()}@${from.split('@')[1]}>`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    text.replace(/\n/g, '\r\n'),
+  ].join('\r\n');
+  await env.ALERT_EMAIL.send(new EmailMessage(from, to, raw));
+}
+
 // ---------------------------------------------------------------- router
 
 export default {
@@ -372,11 +452,20 @@ export default {
         await ensureSchema(env);
       }
       if (request.method === 'GET' || request.method === 'HEAD') {
-        if (path === '/api/summary') return summary(env);
-        if (path === '/api/window') return windowView(env, url);
-        if (path === '/api/species') return speciesDetail(env, url);
+        if (path === '/api/summary') return cached(ctx, path, 60, () => summary(env));
+        if (path === '/api/window') {
+          const w = url.searchParams.get('w') || '24h';
+          if (!WINDOWS[w]) return json({ error: 'bad window' }, 400);
+          return cached(ctx, `${path}?w=${w}`, 60, () => windowView(env, url));
+        }
+        if (path === '/api/species') {
+          const sci = url.searchParams.get('sci') || '';
+          const offset = Math.max(0, Math.floor(Number(url.searchParams.get('offset')) || 0));
+          return cached(ctx, `${path}?sci=${encodeURIComponent(sci)}&offset=${offset}`, 300,
+            () => speciesDetail(env, url));
+        }
         if (path === '/api/about') return about(request, env, ctx, url);
-        if (path === '/api/export.csv') return exportCsv(env);
+        if (path === '/api/export.csv') return cached(ctx, path, 900, () => exportCsv(env));
         if (path.startsWith('/clips/')) return serveClip(request, env, decodeURIComponent(path.slice(7)));
       } else if (path.startsWith('/api/')) {
         if (!(await authorized(request, env))) return json({ error: 'unauthorized' }, 401);
@@ -392,5 +481,8 @@ export default {
       console.error(err);
       return json({ error: 'server error' }, 500);
     }
+  },
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(checkHealth(env));
   },
 };
