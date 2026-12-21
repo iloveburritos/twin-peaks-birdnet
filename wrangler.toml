@@ -14,13 +14,6 @@ STATION_NAME = "Birds of Twin Peaks"
 # immediately.
 PUBLISH_DELAY_HOURS = "0.25"
 
-# Per-visitor limit on audio clips: enough to listen freely, too few to
-# scrape the archive. `period` must be 10 or 60 (seconds).
-[[ratelimits]]
-name = "CLIP_LIMITER"
-namespace_id = "1001"
-simple = { limit = 60, period = 60 }
-
 [[d1_databases]]
 binding = "DB"
 database_name = "twin-peaks-birds"

@@ -271,6 +271,24 @@ async function speciesDetail(env, url) {
     { 'cache-control': 'public, max-age=300' });
 }
 
+// Read endpoints are cached at the edge, so a visitor (or a bot) reloading a
+// page reuses one database query per location per `ttl` seconds instead of
+// running it every time. The key is built only from parameters the endpoint
+// uses, so junk query strings can't bypass the cache.
+async function cached(ctx, keyPath, ttl, build) {
+  const cache = caches.default;
+  const key = new Request(`https://cache.internal/v1${keyPath}`);
+  const hit = await cache.match(key);
+  if (hit) return hit;
+  const res = await build();
+  if (res.status === 200) {
+    const stored = new Response(res.clone().body, res);
+    stored.headers.set('cache-control', `public, max-age=${ttl}`);
+    ctx.waitUntil(cache.put(key, stored));
+  }
+  return res;
+}
+
 // Wikipedia description + eBird code for one species, cached at the edge for
 // a week so Wikipedia is asked at most once per species per week.
 async function about(request, env, ctx, url) {
@@ -315,24 +333,10 @@ async function exportCsv(env) {
   });
 }
 
-// Clips are free to listen to and to link, but each visitor gets a limited
-// number per minute, so nobody can bulk-download the archive by script.
-// Researchers who want everything can ask (see the About section).
-async function clipAllowed(request, env) {
-  if (!env.CLIP_LIMITER) return true; // binding absent (e.g. local dev)
-  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
-  const { success } = await env.CLIP_LIMITER.limit({ key: ip });
-  return success;
-}
-
+// Clip downloads are rate-limited per visitor by a Cloudflare WAF rule on
+// /clips/ (dashboard: Security > Security rules), before the Worker runs.
 async function serveClip(request, env, file) {
   if (!FILE_OK.test(file)) return new Response('Not found', { status: 404 });
-  if (!(await clipAllowed(request, env))) {
-    return new Response(
-      'Too many recordings requested. Please wait a minute. For bulk access to the archive, ' +
-      'see the About section at https://twinpeaksbirds.com\n',
-      { status: 429, headers: { 'retry-after': '60', 'content-type': 'text/plain; charset=utf-8' } });
-  }
   const row = await env.DB.prepare(
     'SELECT 1 FROM detections WHERE file = ?1 AND has_clip = 1 AND ts <= ?2').bind(file, cutoff(env)).first();
   if (!row) return new Response('Not found', { status: 404 });
@@ -372,11 +376,20 @@ export default {
         await ensureSchema(env);
       }
       if (request.method === 'GET' || request.method === 'HEAD') {
-        if (path === '/api/summary') return summary(env);
-        if (path === '/api/window') return windowView(env, url);
-        if (path === '/api/species') return speciesDetail(env, url);
+        if (path === '/api/summary') return cached(ctx, path, 60, () => summary(env));
+        if (path === '/api/window') {
+          const w = url.searchParams.get('w') || '24h';
+          if (!WINDOWS[w]) return json({ error: 'bad window' }, 400);
+          return cached(ctx, `${path}?w=${w}`, 60, () => windowView(env, url));
+        }
+        if (path === '/api/species') {
+          const sci = url.searchParams.get('sci') || '';
+          const offset = Math.max(0, Math.floor(Number(url.searchParams.get('offset')) || 0));
+          return cached(ctx, `${path}?sci=${encodeURIComponent(sci)}&offset=${offset}`, 300,
+            () => speciesDetail(env, url));
+        }
         if (path === '/api/about') return about(request, env, ctx, url);
-        if (path === '/api/export.csv') return exportCsv(env);
+        if (path === '/api/export.csv') return cached(ctx, path, 900, () => exportCsv(env));
         if (path.startsWith('/clips/')) return serveClip(request, env, decodeURIComponent(path.slice(7)));
       } else if (path.startsWith('/api/')) {
         if (!(await authorized(request, env))) return json({ error: 'unauthorized' }, 401);
