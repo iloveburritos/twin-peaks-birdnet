@@ -5,9 +5,11 @@
 // routes are public and only ever return what the Pi chose to send:
 // date, time, species, confidence, and the clip. No coordinates.
 //
-// Bindings (wrangler.toml): DB (D1), CLIPS (R2), ASSETS (static site)
-// Vars: PUBLISH_DELAY_HOURS, STATION_NAME.  Secret: INGEST_TOKEN
+// Bindings (wrangler.toml): DB (D1), CLIPS (R2), ASSETS (static site),
+// ALERT_EMAIL (send_email).  Vars: PUBLISH_DELAY_HOURS, STATION_NAME,
+// ALERT_FROM, ALERT_TO.  Secret: INGEST_TOKEN
 
+import { EmailMessage } from 'cloudflare:email';
 import { speciesAbout } from './wiki.js';
 import EBIRD from './ebird-codes.json';
 
@@ -365,6 +367,80 @@ async function serveObject(request, env, key, cacheControl) {
   return new Response(obj.body, { headers });
 }
 
+// ---------------------------------------------------------------- alerts
+
+// Runs on a schedule (wrangler.toml [triggers]). Emails the owner once when
+// audio stops arriving or the station goes quiet, and once when it recovers.
+const ALERT_AFTER_SECS = 3 * 3600;
+const ALERT_STATES = {
+  0: null,
+  1: 'Audio has stopped uploading',
+  2: 'The station is offline',
+};
+
+async function checkHealth(env) {
+  await ensureSchema(env);
+  const now = Math.floor(Date.now() / 1000);
+  const [det, clip, seen, prev] = await env.DB.batch([
+    env.DB.prepare('SELECT MAX(ts) AS ts FROM detections'),
+    env.DB.prepare('SELECT MAX(ts) AS ts FROM detections WHERE has_clip = 1'),
+    env.DB.prepare(`SELECT v FROM meta WHERE k = 'last_seen'`),
+    env.DB.prepare(`SELECT v FROM meta WHERE k = 'alert_state'`),
+  ]);
+  const lastDet = det.results[0]?.ts ?? null;
+  const lastClip = clip.results[0]?.ts ?? null;
+  const lastSeen = seen.results[0]?.v ?? null;
+  const before = prev.results[0] ? prev.results[0].v : null; // null: first run
+
+  let state = 0;
+  if (lastSeen !== null && now - lastSeen > ALERT_AFTER_SECS) state = 2;
+  else if (lastDet !== null && lastDet - (lastClip ?? 0) > ALERT_AFTER_SECS) state = 1;
+  if (state === before) return;
+
+  const fmt = (ts) => (ts ? new Date(ts * 1000).toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }) + ' Pacific' : 'never');
+  const facts = [
+    `Last detection: ${fmt(lastDet)}`,
+    `Last detection with audio: ${fmt(lastClip)}`,
+    `Station last checked in: ${fmt(lastSeen)}`,
+  ].join('\n');
+  let subject, body;
+  if (before === null) {
+    subject = 'Bird station alerts are set up';
+    body = `You'll get an email from this address if audio stops uploading to ` +
+      `twinpeaksbirds.com, or if the station goes offline, for more than 3 hours, ` +
+      `and another when it recovers.\n\nRight now: ${state ? ALERT_STATES[state] : 'all good'}.`;
+  } else if (state) {
+    subject = ALERT_STATES[state];
+    body = state === 2
+      ? `The Pi hasn't checked in for over 3 hours. Its battery may be flat, or it lost Wi-Fi.`
+      : `Detections are still arriving, but none has had audio for over 3 hours. ` +
+        `On the Pi, check: journalctl -u twinpeaks-uploader -n 20 --no-pager`;
+  } else {
+    subject = 'Bird station recovered';
+    body = 'Audio is uploading again.';
+  }
+  await sendAlert(env, `Birds of Twin Peaks: ${subject}`, `${body}\n\n${facts}\n\nhttps://twinpeaksbirds.com\n`);
+  await env.DB.prepare(
+    `INSERT INTO meta (k, v) VALUES ('alert_state', ?1)
+       ON CONFLICT(k) DO UPDATE SET v = excluded.v`).bind(state).run();
+}
+
+async function sendAlert(env, subject, text) {
+  const from = env.ALERT_FROM, to = env.ALERT_TO;
+  const raw = [
+    `From: Birds of Twin Peaks <${from}>`,
+    `To: ${to}`,
+    `Subject: ${subject}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${crypto.randomUUID()}@${from.split('@')[1]}>`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    text.replace(/\n/g, '\r\n'),
+  ].join('\r\n');
+  await env.ALERT_EMAIL.send(new EmailMessage(from, to, raw));
+}
+
 // ---------------------------------------------------------------- router
 
 export default {
@@ -405,5 +481,8 @@ export default {
       console.error(err);
       return json({ error: 'server error' }, 500);
     }
+  },
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(checkHealth(env));
   },
 };
