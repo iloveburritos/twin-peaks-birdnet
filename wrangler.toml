@@ -29,7 +29,7 @@ bucket_name = "twin-peaks-clips"
 # quiet for 3 hours, and again on recovery. Needs Email Routing enabled on
 # the domain, with ALERT_TO verified as a destination address.
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["*/10 * * * *"]
 
 [[send_email]]
 name = "ALERT_EMAIL"
