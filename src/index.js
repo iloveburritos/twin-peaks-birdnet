@@ -371,7 +371,7 @@ async function serveObject(request, env, key, cacheControl) {
 
 // Runs on a schedule (wrangler.toml [triggers]). Emails the owner once when
 // audio stops arriving or the station goes quiet, and once when it recovers.
-const ALERT_AFTER_SECS = 3 * 3600;
+const AUDIO_AFTER_SECS = 3 * 3600;
 const ALERT_STATES = {
   0: null,
   1: 'Audio has stopped uploading',
@@ -393,8 +393,8 @@ async function checkHealth(env) {
   const before = prev.results[0] ? prev.results[0].v : null; // null: first run
 
   let state = 0;
-  if (lastSeen !== null && now - lastSeen > ALERT_AFTER_SECS) state = 2;
-  else if (lastDet !== null && lastDet - (lastClip ?? 0) > ALERT_AFTER_SECS) state = 1;
+  if (lastSeen !== null && now - lastSeen > OFFLINE_AFTER_SECS) state = 2;
+  else if (lastDet !== null && lastDet - (lastClip ?? 0) > AUDIO_AFTER_SECS) state = 1;
   if (state === before) return;
 
   const fmt = (ts) => (ts ? new Date(ts * 1000).toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }) + ' Pacific' : 'never');
@@ -407,12 +407,13 @@ async function checkHealth(env) {
   if (before === null) {
     subject = 'Bird station alerts are set up';
     body = `You'll get an email from this address if audio stops uploading to ` +
-      `twinpeaksbirds.com, or if the station goes offline, for more than 3 hours, ` +
+      `twinpeaksbirds.com for more than 3 hours, or if the station goes offline for ` +
+      `more than 30 minutes, ` +
       `and another when it recovers.\n\nRight now: ${state ? ALERT_STATES[state] : 'all good'}.`;
   } else if (state) {
     subject = ALERT_STATES[state];
     body = state === 2
-      ? `The Pi hasn't checked in for over 3 hours. Its battery may be flat, or it lost Wi-Fi.`
+      ? `The Pi hasn't checked in for over 30 minutes. Its battery may be flat, or it lost Wi-Fi.`
       : `Detections are still arriving, but none has had audio for over 3 hours. ` +
         `On the Pi, check: journalctl -u twinpeaks-uploader -n 20 --no-pager`;
   } else {
